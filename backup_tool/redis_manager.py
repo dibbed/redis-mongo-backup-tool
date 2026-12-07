@@ -1,132 +1,169 @@
 import base64
-try:  # Prefer ujson for speed; fallback to stdlib json
-    import ujson as json  # type: ignore[import-not-found]
-except Exception:  # pragma: no cover - fallback
-    import json  # type: ignore[no-redef]
+import hashlib
+import itertools
+import json
 import logging
 import os
-from typing import Dict, Generator, Iterable, List
+import re
+import tempfile
+from pathlib import Path
+from typing import Iterable
 
 import redis
-
 
 logger = logging.getLogger(__name__)
 
 
+def _b64(value: bytes) -> str:
+    return base64.b64encode(value).decode("ascii")
+
+
+def _unb64(value: str) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError("Invalid base64 field")
+    return base64.b64decode(value, validate=True)
+
+
+def _line(value: dict) -> bytes:
+    return (json.dumps(value, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
 class RedisBackupManager:
-    """Manage backup/restore/clear operations for Redis keys by pattern.
+    """Streaming Redis DUMP/RESTORE backups; binary keys and values are preserved."""
 
-    Pattern is passed directly to SCAN's `match` (supports `*` wildcard, etc.).
-    """
+    def __init__(self, redis_url: str, decode_responses: bool = False) -> None:
+        if decode_responses:
+            raise ValueError("Binary Redis responses are required")
+        self.client = redis.Redis.from_url(redis_url, decode_responses=False)
+        if self.client.connection_pool.connection_kwargs.get("decode_responses"):
+            raise ValueError("Redis URL must not enable decode_responses")
 
-    def __init__(self, redis_url: str, decode_responses: bool = True) -> None:
-        self.client = redis.Redis.from_url(redis_url, decode_responses=decode_responses)
-
-    def _scan_keys(self, pattern: str) -> Generator[str, None, None]:
+    def _scan_keys(self, pattern: str):
         cursor = 0
         while True:
-            cursor, keys = self.client.scan(cursor=cursor, match=pattern)
-            for key in keys:
-                yield key
+            cursor, keys = self.client.scan(cursor=cursor, match=pattern, count=200)
+            yield from keys
             if cursor == 0:
                 break
 
     @staticmethod
     def _pattern_to_filename(pattern: str) -> str:
-        import re
-        import hashlib
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", pattern).strip("_.")[:40] or "pattern"
+        digest = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+        return f"redis-{safe}-{digest}.jsonl"
 
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", pattern).strip("_")
-        if not safe:
-            safe = "pattern"
+    @staticmethod
+    def _legacy_filename(pattern: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", pattern).strip("_") or "pattern"
         if len(safe) > 64:
             safe = f"{safe[:64]}_{hashlib.sha1(pattern.encode()).hexdigest()[:8]}"
         return f"{safe}.json"
 
-    def backup(self, pattern: str, backup_dir: str) -> List[str]:
-        """Backup keys matching the given SCAN pattern to JSON in backup_dir."""
-        keys = list(self._scan_keys(pattern))
-        logger.info("Found %d keys for pattern '%s'", len(keys), pattern)
-
-        backup_data: Dict[str, Dict[str, object]] = {}
-
-        for key in keys:
-            try:
-                dumped_value = self.client.dump(key)  # bytes
-                ttl = self.client.pttl(key)  # milliseconds, -1 no expire, -2 no key
-                ttl = int(ttl) if ttl is not None else -1
-
-                backup_data[str(key)] = {
-                    "value": base64.b64encode(dumped_value).decode("utf-8"),
-                    "ttl": ttl,
-                }
-            except Exception as e:
-                logger.error("Error dumping key %s: %s", key, e)
-
-        os.makedirs(backup_dir, exist_ok=True)
-        out_path = os.path.join(backup_dir, self._pattern_to_filename(pattern))
+    def backup(self, pattern: str, backup_dir: str) -> int:
+        """Stream records into a temporary file; publish only a completed backup."""
+        directory = Path(backup_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / self._pattern_to_filename(pattern)
+        count = 0
+        digest = hashlib.sha256()
+        fd, staging = tempfile.mkstemp(prefix=".redis-", suffix=".tmp", dir=directory)
         try:
-            with open(out_path, "w", encoding="utf-8") as f:
-                try:
-                    json.dump(backup_data, f, ensure_ascii=False, indent=2)
-                except TypeError:
-                    # Some json backends may not support indent/ensure_ascii
-                    json.dump(backup_data, f)
-            logger.info("Backup written: %s", out_path)
-        except Exception as e:
-            logger.error("Error saving backup file %s: %s", out_path, e)
-
-        return keys
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(_line({"version": 2, "pattern": pattern}))
+                for key in self._scan_keys(pattern):
+                    # Commands execute together so DUMP, remaining TTL and server
+                    # clock describe the same key as closely as Redis permits.
+                    with self.client.pipeline(transaction=True) as pipe:
+                        payload, ttl, (seconds, micros) = pipe.dump(key).pttl(key).time().execute()
+                    if payload is None or ttl in (-2, 0):
+                        continue
+                    if ttl < -1:
+                        raise ValueError("Unexpected Redis TTL")
+                    expires_at = 0 if ttl == -1 else seconds * 1000 + micros // 1000 + ttl
+                    record = _line({"key": _b64(key), "value": _b64(payload), "expires_at_ms": expires_at})
+                    handle.write(record)
+                    digest.update(record)
+                    count += 1
+                handle.write(_line({"count": count, "sha256": digest.hexdigest()}))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staging, target)
+        finally:
+            Path(staging).unlink(missing_ok=True)
+        logger.info("Backup written: %s (%d records)", target, count)
+        return count
 
     def clear_by_pattern(self, pattern: str) -> int:
-        """Delete all keys matching the given pattern. Returns number deleted."""
-        keys = list(self._scan_keys(pattern))
-        return self.clear_keys(keys)
+        return self.clear_keys(self._scan_keys(pattern))
 
-    def clear_keys(self, keys: Iterable[str]) -> int:
-        keys_list = list(keys)
-        if not keys_list:
-            logger.info("No keys to delete.")
-            return 0
-        pipe = self.client.pipeline()
-        for k in keys_list:
-            pipe.delete(k)
-        results = pipe.execute()
-        deleted = sum(1 for r in results if isinstance(r, int) and r > 0)
-        logger.info("Deleted %d/%d keys", deleted, len(keys_list))
-        return deleted
+    def clear_keys(self, keys: Iterable) -> int:
+        iterator = iter(keys)
+        deleted = 0
+        while True:
+            batch = list(itertools.islice(iterator, 200))
+            if not batch:
+                return deleted
+            with self.client.pipeline(transaction=False) as pipe:
+                for key in batch:
+                    pipe.delete(key)
+                deleted += sum(pipe.execute())
 
-    def restore(self, pattern: str, backup_dir: str) -> None:
-        """Restore keys from backup file derived from pattern.
+    @staticmethod
+    def _records(handle, pattern: str):
+        if json.loads(handle.readline()) != {"version": 2, "pattern": pattern}:
+            raise ValueError("Backup version or pattern mismatch")
+        digest = hashlib.sha256()
+        count = 0
+        for line in handle:
+            row = json.loads(line)
+            if set(row) == {"count", "sha256"}:
+                if row["count"] != count or row["sha256"] != digest.hexdigest() or handle.read(1):
+                    raise ValueError("Backup checksum/count mismatch or trailing data")
+                return
+            if set(row) != {"key", "value", "expires_at_ms"}:
+                raise ValueError("Invalid backup record")
+            key, value = _unb64(row["key"]), _unb64(row["value"])
+            expiry = row["expires_at_ms"]
+            if not value or type(expiry) is not int or expiry < 0:
+                raise ValueError("Invalid backup payload or expiry")
+            digest.update(line)
+            count += 1
+            yield key, value, expiry
+        raise ValueError("Incomplete backup: missing footer")
 
-        Looks for backup at backup_dir/<sanitized(pattern)>.json
-        """
-        path = os.path.join(backup_dir, self._pattern_to_filename(pattern))
-        if not os.path.exists(path):
-            logger.error("Backup file not found: %s", path)
-            return
-
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                backup_data = json.load(f)
-        except Exception as e:
-            logger.error("Error reading backup file %s: %s", path, e)
-            return
-
-        pipe = self.client.pipeline()
-        for key, data in backup_data.items():
-            try:
-                binary_value = base64.b64decode(data["value"])  # bytes
-                ttl = int(data.get("ttl", 0))
-                ttl = ttl if ttl and ttl > 0 else 0
-                pipe.restore(key, ttl, binary_value, replace=True)
-            except redis.exceptions.ResponseError as e:
-                logger.error("RESTORE error for key %s: %s", key, e)
-            except Exception as e:
-                logger.error("Error preparing key %s for restore: %s", key, e)
-
-        try:
-            pipe.execute()
-            logger.info("Restore completed from %s", path)
-        except redis.exceptions.ResponseError as e:
-            logger.error("Error executing restore pipeline: %s", e)
+    def restore(self, pattern: str, backup_dir: str, *, legacy: bool = False) -> int:
+        directory = Path(backup_dir)
+        if legacy:
+            # Explicit opt-in because old sanitized names could collide and
+            # old snapshots did not preserve binary keys or absolute expiry.
+            with (directory / self._legacy_filename(pattern)).open(encoding="utf-8") as handle:
+                data = json.load(handle)
+            records = []
+            for key, row in data.items():
+                ttl = row.get("ttl", -1)
+                if type(ttl) is not int or ttl < -2:
+                    raise ValueError("Invalid legacy TTL")
+                payload = _unb64(row["value"])
+                if not payload:
+                    raise ValueError("Invalid legacy payload")
+                if ttl not in (-2, 0):
+                    records.append((key, payload, max(ttl, 0)))
+            for key, value, ttl in records:
+                self.client.restore(key, ttl, value, replace=True)
+            return len(records)
+        target = directory / self._pattern_to_filename(pattern)
+        restored = 0
+        with target.open("rb") as handle:
+            # Validate the entire stream before making any Redis changes.
+            for _ in self._records(handle, pattern):
+                pass
+            handle.seek(0)
+            for key, value, expiry in self._records(handle, pattern):
+                if expiry:
+                    seconds, micros = self.client.time()
+                    if expiry <= seconds * 1000 + micros // 1000:
+                        continue
+                self.client.restore(key, expiry, value, replace=True, absttl=bool(expiry))
+                restored += 1
+        logger.info("Restored %d records from %s", restored, target)
+        return restored

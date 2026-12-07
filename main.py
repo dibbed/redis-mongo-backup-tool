@@ -75,6 +75,8 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             r_restore.add_argument(name, **arg["kwargs"])  # type: ignore[arg-type]
 
+    r_restore.add_argument("--legacy", action="store_true", help="Read the old sanitized JSON backup format")
+
     # Mongo commands
     mongo_parser = subparsers.add_parser("mongo", help="MongoDB operations")
     mongo_sub = mongo_parser.add_subparsers(dest="action", required=True)
@@ -110,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     for arg in m_common:
         m_restore.add_argument(arg["name"], **arg["kwargs"])  # type: ignore[arg-type]
 
+    m_restore.add_argument("--legacy", action="store_true", help="Read the old database directory format")
     return parser
 
 
@@ -117,13 +120,13 @@ def handle_redis(args: argparse.Namespace) -> None:
     mgr = RedisBackupManager(args.redis_url)
     if args.action == "backup":
         ensure_dir(args.backup_dir)
-        keys = mgr.backup(args.pattern, args.backup_dir)
-        logging.info("Backed up %d keys for pattern '%s'", len(keys), args.pattern)
+        count = mgr.backup(args.pattern, args.backup_dir)
+        logging.info("Backed up %d records for pattern '%s'", count, args.pattern)
     elif args.action == "clear":
         deleted = mgr.clear_by_pattern(args.pattern)
         logging.info("Deleted %d keys for pattern '%s'", deleted, args.pattern)
     elif args.action == "restore":
-        mgr.restore(args.pattern, args.backup_dir)
+        mgr.restore(args.pattern, args.backup_dir, legacy=args.legacy)
     else:
         raise ValueError(f"Unknown redis action: {args.action}")
 
@@ -136,7 +139,7 @@ def handle_mongo(args: argparse.Namespace) -> None:
     elif args.action == "clear":
         mgr.clear(args.name)
     elif args.action == "restore":
-        mgr.restore(args.name, args.backup_dir)
+        mgr.restore(args.name, args.backup_dir, legacy=args.legacy)
     else:
         raise ValueError(f"Unknown mongo action: {args.action}")
 
@@ -146,12 +149,17 @@ def main() -> None:
     args = parser.parse_args()
     setup_logging(args.log_level)
 
-    if args.service == "redis":
-        handle_redis(args)
-    elif args.service == "mongo":
-        handle_mongo(args)
-    else:
-        parser.error("Unknown service")
+    try:
+        if args.service == "redis":
+            handle_redis(args)
+        elif args.service == "mongo":
+            handle_mongo(args)
+        else:
+            parser.error("Unknown service")
+    except Exception as exc:
+        # Avoid dumping connection URIs or credentials from provider exceptions.
+        logging.error("Operation failed (%s). Check connection, permissions and backup files.", type(exc).__name__)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

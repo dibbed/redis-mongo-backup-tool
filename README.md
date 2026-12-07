@@ -2,6 +2,7 @@
 
 A small, modular CLI to back up, restore, and clear Redis keyspaces (by pattern) and MongoDB databases. It wraps Redis operations in Python and shells out to MongoDB Database Tools (`mongodump`/`mongorestore`).
 
+[![CI](https://github.com/dibbed/redis-mongo-backup-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/dibbed/redis-mongo-backup-tool/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-blue)
 
@@ -48,21 +49,21 @@ python main.py redis backup --pattern "myapp:*" --backup-dir backups --redis-url
 # Clear all keys matching pattern (quoted)
 python main.py redis clear --pattern "myapp:*" --redis-url redis://localhost:6379/0
 
-# Restore from backups/<sanitized-pattern>.json (quoted)
+# Restore the new streaming JSONL snapshot (quoted)
 python main.py redis restore --pattern "myapp:*" --backup-dir backups --redis-url redis://localhost:6379/0
 ```
 
 ### MongoDB
-Uses the database name exactly as provided. Avoid spaces in DB names. If you must include spaces, wrap the value in quotes.
+Uses exact database names containing 1–63 ASCII letters, digits, underscores or hyphens. System databases are rejected.
 ```
-# Backup database `my app` into ./backups (quoted)
-python main.py mongo backup --name "my app" --backup-dir backups --mongo-uri mongodb://localhost:27017/
+# Backup database `myapp` into ./backups (quoted)
+python main.py mongo backup --name myapp --backup-dir backups --mongo-uri mongodb://localhost:27017/
 
 # Drop database `myapp`
 python main.py mongo clear --name myapp --mongo-uri mongodb://localhost:27017/
 
-# Restore from ./backups/my app (quoted)
-python main.py mongo restore --name "my app" --backup-dir backups --mongo-uri mongodb://localhost:27017/
+# Restore the new MongoDB archive
+python main.py mongo restore --name myapp --backup-dir backups --mongo-uri mongodb://localhost:27017/
 ```
 
 ## Configuration
@@ -100,3 +101,13 @@ MIT. See `LICENSE` for details.
 
 ## Contact
 - GitHub: https://github.com/dibbed
+
+## Backup integrity and compatibility
+
+Redis backups stream binary keys and DUMP payloads into a versioned JSONL file with a collision-resistant pattern filename and checksum/count footer. Files replace an older backup only after successful completion. Restore validates the entire file before writing, preserves absolute expiration (Redis 5+), and skips expired records. SCAN can yield duplicate records and is not a point-in-time database snapshot; use a quiescent source for consistent backups. Restore can partially apply if the destination fails during writing, so test against a disposable database first.
+
+MongoDB uses a staged archive file, preserving the previous archive if mongodump fails. Restore uses --drop for the named database namespace; this replaces collections in the archive and is not transactional.
+
+Old Redis JSON and MongoDB directory backups remain readable via the explicit `--legacy` flag on restore. Old Redis backups cannot reconstruct absolute expiry or binary keys lost by the earlier format. New writes do not overwrite old-format backups.
+
+Both clear and restore are destructive operations. Protect backups from untrusted modification and keep an independent backup. Run `python -m pip install pytest` and `python -m pytest -q`; the CI Redis service tests use disposable keys, and Mongo command tests use mocks.

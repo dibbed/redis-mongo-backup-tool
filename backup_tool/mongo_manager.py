@@ -1,83 +1,80 @@
+import hashlib
 import logging
 import os
-import shutil
+import re
 import subprocess
+import tempfile
+from pathlib import Path
 
 from pymongo import MongoClient
-
 
 logger = logging.getLogger(__name__)
 
 
-class MongoBackupManager:
-    """Manage backup/restore/clear operations for MongoDB databases.
+def _validate_name(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", name):
+        raise ValueError("Use a database name of 1–63 letters, digits, underscores or hyphens")
+    if name.lower() in {"admin", "local", "config"}:
+        raise ValueError("System databases are not supported")
+    return name
 
-    Uses the database name exactly as provided (no automatic prefixing).
-    """
+
+class MongoBackupManager:
+    """Backup and restore a named MongoDB database via Database Tools."""
 
     def __init__(self, mongo_uri: str) -> None:
         self.mongo_uri = mongo_uri
 
-    def clear(self, name: str) -> None:
-        db_name = name
+    @staticmethod
+    def _archive_name(name: str) -> str:
+        return f"mongo-{name}-{hashlib.sha256(name.encode()).hexdigest()[:16]}.archive"
+
+    @staticmethod
+    def _run(command):
         try:
-            with MongoClient(self.mongo_uri) as client:
-                client.drop_database(db_name)
-                logger.info("Dropped database: %s", db_name)
-        except Exception as e:
-            logger.error("Error dropping database %s: %s", db_name, e)
+            subprocess.run(command, check=True)
+        except FileNotFoundError:
+            raise RuntimeError(f"{command[0]} not found; install MongoDB Database Tools") from None
+        except subprocess.CalledProcessError as exc:
+            # Avoid printing the full argv, which can include a credential URI.
+            raise RuntimeError(f"{command[0]} failed (exit {exc.returncode})") from None
+
+    def clear(self, name: str) -> None:
+        db_name = _validate_name(name)
+        with MongoClient(self.mongo_uri) as client:
+            client.drop_database(db_name)
+        logger.info("Dropped database: %s", db_name)
 
     def backup(self, name: str, backup_dir: str) -> None:
-        db_name = name
-        specific_backup_dir = os.path.join(backup_dir, db_name)
-
-        if os.path.exists(specific_backup_dir):
-            try:
-                shutil.rmtree(specific_backup_dir)
-                logger.info("Removed previous backup directory: %s", specific_backup_dir)
-            except Exception as e:
-                logger.error("Could not remove previous backup dir %s: %s", specific_backup_dir, e)
-
-        os.makedirs(backup_dir, exist_ok=True)
-
-        dump_command = [
-            "mongodump",
-            "--uri",
-            self.mongo_uri,
-            "--db",
-            db_name,
-            "--out",
-            backup_dir,
-        ]
+        db_name = _validate_name(name)
+        directory = Path(backup_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / self._archive_name(db_name)
+        fd, staging = tempfile.mkstemp(prefix=".mongo-", suffix=".tmp", dir=directory)
+        os.close(fd)
         try:
-            subprocess.run(dump_command, check=True)
-            logger.info("Backup of database '%s' completed successfully.", db_name)
-        except FileNotFoundError:
-            logger.error("'mongodump' not found. Please install MongoDB Database Tools and ensure it's on PATH.")
-        except subprocess.CalledProcessError as e:
-            logger.error("Error occurred during mongodump: %s", e)
+            self._run(["mongodump", "--uri", self.mongo_uri, "--db", db_name, "--archive=" + staging])
+            if not Path(staging).is_file() or Path(staging).stat().st_size == 0:
+                raise RuntimeError("mongodump did not produce an archive")
+            with open(staging, "r+b") as handle:
+                os.fsync(handle.fileno())
+            os.replace(staging, target)
+        finally:
+            Path(staging).unlink(missing_ok=True)
+        logger.info("Backup written: %s", target)
 
-    def restore(self, name: str, backup_dir: str) -> None:
-        db_name = self._full_db_name(name)
-        specific_backup_dir = os.path.join(backup_dir, db_name)
-
-        if not os.path.exists(specific_backup_dir):
-            logger.error("No backup found at '%s'. Restoration aborted.", specific_backup_dir)
-            return
-
-        restore_command = [
-            "mongorestore",
-            "--uri",
-            self.mongo_uri,
-            "--db",
-            db_name,
-            "--drop",
-            specific_backup_dir,
-        ]
-        try:
-            subprocess.run(restore_command, check=True)
-            logger.info("Restoration of database '%s' completed successfully.", db_name)
-        except FileNotFoundError:
-            logger.error("'mongorestore' not found. Please install MongoDB Database Tools and ensure it's on PATH.")
-        except subprocess.CalledProcessError as e:
-            logger.error("Error occurred during mongorestore: %s", e)
+    def restore(self, name: str, backup_dir: str, *, legacy: bool = False) -> None:
+        db_name = _validate_name(name)
+        directory = Path(backup_dir)
+        if legacy:
+            source = directory / db_name
+            if not source.is_dir() or source.is_symlink() or not any(source.glob("*.bson")):
+                raise FileNotFoundError("Legacy MongoDB dump directory missing or empty")
+            options = ["--db", db_name, str(source)]
+        else:
+            source = directory / self._archive_name(db_name)
+            if not source.is_file() or source.stat().st_size == 0:
+                raise FileNotFoundError("MongoDB archive missing or empty")
+            options = ["--archive=" + str(source), "--nsInclude", db_name + ".*"]
+        self._run(["mongorestore", "--uri", self.mongo_uri, "--drop", *options])
+        logger.info("Restored database: %s", db_name)
