@@ -63,9 +63,13 @@ class MongoBackupManager:
             Path(staging).unlink(missing_ok=True)
         logger.info("Backup written: %s", target)
 
-    def restore(self, name: str, backup_dir: str, *, legacy: bool = False) -> None:
+    def restore(self, name: str, backup_dir: str, *, legacy: bool = False, target_db: str | None = None) -> None:
         db_name = _validate_name(name)
         directory = Path(backup_dir)
+        if target_db is not None:
+            target_db = _validate_name(target_db)
+            if legacy or target_db == db_name:
+                raise ValueError("Staged restore requires a modern archive and a different database")
         if legacy:
             source = directory / db_name
             if not source.is_dir() or source.is_symlink() or not any(source.glob("*.bson")):
@@ -73,8 +77,15 @@ class MongoBackupManager:
             options = ["--db", db_name, str(source)]
         else:
             source = directory / self._archive_name(db_name)
-            if not source.is_file() or source.stat().st_size == 0:
+            if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
                 raise FileNotFoundError("MongoDB archive missing or empty")
             options = ["--archive=" + str(source), "--nsInclude", db_name + ".*"]
-        self._run(["mongorestore", "--uri", self.mongo_uri, "--drop", *options])
-        logger.info("Restored database: %s", db_name)
+        if target_db is not None:
+            with MongoClient(self.mongo_uri, serverSelectionTimeoutMS=5000) as client:
+                if client[target_db].list_collection_names():
+                    raise ValueError("Reserved staging database must be empty")
+            options.extend(["--nsFrom", db_name + ".*", "--nsTo", target_db + ".*"])
+        else:
+            options.insert(0, "--drop")
+        self._run(["mongorestore", "--uri", self.mongo_uri, "--stopOnError", *options])
+        logger.info("Restored database: %s", target_db or db_name)

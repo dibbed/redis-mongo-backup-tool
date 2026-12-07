@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import redis
 
@@ -34,6 +36,7 @@ class RedisBackupManager:
     def __init__(self, redis_url: str, decode_responses: bool = False) -> None:
         if decode_responses:
             raise ValueError("Binary Redis responses are required")
+        self._redis_url = redis_url
         self.client = redis.Redis.from_url(redis_url, decode_responses=False)
         if self.client.connection_pool.connection_kwargs.get("decode_responses"):
             raise ValueError("Redis URL must not enable decode_responses")
@@ -153,8 +156,14 @@ class RedisBackupManager:
             return len(records)
         target = directory / self._pattern_to_filename(pattern)
         restored = 0
-        with target.open("rb") as handle:
-            # Validate the entire stream before making any Redis changes.
+        if target.is_symlink():
+            raise ValueError("Refusing symbolic-link backup")
+        # A private disk-backed snapshot prevents a concurrent rewrite of the
+        # input file from changing records after the validation pass.
+        with tempfile.TemporaryFile(mode="w+b") as handle:
+            with target.open("rb") as source:
+                shutil.copyfileobj(source, handle, length=1024 * 1024)
+            handle.seek(0)
             for _ in self._records(handle, pattern):
                 pass
             handle.seek(0)
@@ -167,3 +176,53 @@ class RedisBackupManager:
                 restored += 1
         logger.info("Restored %d records from %s", restored, target)
         return restored
+
+    def restore_atomic_full(self, backup_dir: str, staging_db: int) -> int:
+        """Restore a full backup into an empty reserved DB, then SWAPDB.
+
+        Standalone primary Redis only. The operator must stop writers and
+        reserve both databases. No automatic retry or cleanup after a failed
+        or uncertain swap. The old destination remains in staging_db.
+        """
+        live_db = int(self.client.connection_pool.connection_kwargs.get("db", 0))
+        if type(staging_db) is not int or staging_db < 0 or staging_db == live_db:
+            raise ValueError("Staging DB must be a different nonnegative database index")
+        parsed = urlsplit(self._redis_url)
+        if parsed.scheme not in ("redis", "rediss"):
+            raise ValueError("Atomic swap requires an explicit redis:// or rediss:// URL")
+        if self.client.info("cluster").get("cluster_enabled") != 0:
+            raise ValueError("Atomic swap requires standalone Redis")
+        if self.client.info("replication").get("role") != "master":
+            raise ValueError("Atomic swap requires the primary Redis server")
+        query = urlencode([(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "db"])
+        stage_url = urlunsplit((parsed.scheme, parsed.netloc, "/" + str(staging_db), query, ""))
+        stage = RedisBackupManager(stage_url)
+        try:
+            if stage.client.connection_pool.connection_kwargs.get("db") != staging_db:
+                raise ValueError("Staging DB selection could not be verified")
+            live_id = self.client.info("server").get("run_id")
+            if not live_id or stage.client.info("server").get("run_id") != live_id:
+                raise ValueError("Staging database must be on the same Redis server")
+            if stage.client.dbsize() != 0:
+                raise ValueError("Reserved staging DB must be empty")
+            restored = stage.restore("*", backup_dir)
+            # Duplicate SCAN records, expiring keys or outside writes can
+            # invalidate the count. Refuse cutover instead of guessing.
+            if stage.client.dbsize() != restored:
+                raise RuntimeError("Staged key count differs from restored records; no swap attempted")
+            # SWAPDB is not idempotent: a retry could undo a successful swap.
+            pool = self.client.connection_pool
+            conn = pool.get_connection("SWAPDB")
+            try:
+                conn.send_command("SWAPDB", live_db, staging_db)
+                if conn.read_response() not in (b"OK", "OK"):
+                    raise RuntimeError("Unexpected SWAPDB acknowledgement")
+            except Exception:
+                conn.disconnect()
+                raise RuntimeError("Swap acknowledgement uncertain; inspect both databases before retrying") from None
+            finally:
+                pool.release(conn)
+            logger.info("Full DB swap acknowledged; old destination retained in DB %d", staging_db)
+            return restored
+        finally:
+            stage.client.close()

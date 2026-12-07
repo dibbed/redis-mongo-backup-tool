@@ -1,6 +1,6 @@
 # Redis & Mongo Backup Tool
 
-Stream binary-safe Redis snapshots and staged MongoDB archives. Verify the backup before restoring, and use a disposable destination first: restore is destructive and not transactional.
+Stream binary-safe Redis snapshots and staged MongoDB archives. Verify the backup before restoring, and use a disposable destination first: ordinary restore is destructive and not transactional; an explicit full Redis swap is available.
 
 
 A small, modular CLI to back up, restore, and clear Redis keyspaces (by pattern) and MongoDB databases. It wraps Redis operations in Python and shells out to MongoDB Database Tools (`mongodump`/`mongorestore`).
@@ -116,3 +116,11 @@ Old Redis JSON and MongoDB directory backups remain readable via the explicit `-
 Both clear and restore are destructive operations. Protect backups from untrusted modification and keep an independent backup. Run `python -m pip install pytest` and `python -m pytest -q`; the CI Redis service tests use disposable keys, and Mongo command tests use mocks.
 
 [Start here: use cases, examples and limitations](docs/START_HERE.md)
+
+## Staged restore and archive encryption
+
+- Regular pattern restore and ordinary MongoDB restore are destructive and may partially apply. Validate against disposable destinations before production use.
+- Redis full database replacement: stop all writers, reserve an empty staging DB on the same standalone primary, and run `python main.py redis restore --pattern "*" --backup-dir backups --redis-url redis://localhost:6379/1 --atomic-swap-db 2`. The old live database remains in DB 2 after acknowledged SWAPDB. Do not retry an uncertain swap; inspect both databases first. Not for Redis Cluster, partial patterns, or concurrent writes.
+- MongoDB: restore into a different reserved empty database with `python main.py mongo restore --name myapp --target-db myapp_stage --backup-dir backups`. This is not an atomic multi-collection replacement. Partial staging data may remain on failure; inspect it before cleanup.
+- Archive encryption is separate from the backup operation: `python main.py archive keygen --key-file backup.key`, then `python main.py archive encrypt --key-file backup.key --input backup.jsonl --output backup.enc`. Use `archive decrypt` with the encrypted input and a new output path before restore. Keep keys offline, separate from backups, and restrict file access (including Windows ACLs). Plaintext input is not deleted. Existing outputs are never overwritten. Authentication failure does not publish plaintext. AES-GCM is a single-message format, subject to its maximum message length.
+- See [local integration evidence](docs/VALIDATION_20261207.md).

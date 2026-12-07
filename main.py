@@ -77,6 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     r_restore.add_argument("--legacy", action="store_true", help="Read the old sanitized JSON backup format")
 
+    r_restore.add_argument('--atomic-swap-db', type=int, help='Full standalone Redis restore into a reserved empty DB, then swap DBs. Requires stopped writers and --pattern *.')
+
     # Mongo commands
     mongo_parser = subparsers.add_parser("mongo", help="MongoDB operations")
     mongo_sub = mongo_parser.add_subparsers(dest="action", required=True)
@@ -113,6 +115,15 @@ def build_parser() -> argparse.ArgumentParser:
         m_restore.add_argument(arg["name"], **arg["kwargs"])  # type: ignore[arg-type]
 
     m_restore.add_argument("--legacy", action="store_true", help="Read the old database directory format")
+    m_restore.add_argument("--target-db", help="Restore modern archive into a different reserved empty database without dropping collections")
+    archive = subparsers.add_parser("archive", help="Authenticated streaming archive encryption")
+    archive_sub = archive.add_subparsers(dest="action", required=True)
+    for action in ("keygen", "encrypt", "decrypt"):
+        cmd = archive_sub.add_parser(action)
+        cmd.add_argument("--key-file", required=True)
+        if action != "keygen":
+            cmd.add_argument("--input", required=True)
+            cmd.add_argument("--output", required=True)
     return parser
 
 
@@ -126,7 +137,12 @@ def handle_redis(args: argparse.Namespace) -> None:
         deleted = mgr.clear_by_pattern(args.pattern)
         logging.info("Deleted %d keys for pattern '%s'", deleted, args.pattern)
     elif args.action == "restore":
-        mgr.restore(args.pattern, args.backup_dir, legacy=args.legacy)
+        if args.atomic_swap_db is not None:
+            if args.legacy or args.pattern != "*":
+                raise ValueError("Atomic swap requires a modern full-database backup and --pattern *")
+            mgr.restore_atomic_full(args.backup_dir, args.atomic_swap_db)
+        else:
+            mgr.restore(args.pattern, args.backup_dir, legacy=args.legacy)
     else:
         raise ValueError(f"Unknown redis action: {args.action}")
 
@@ -139,7 +155,7 @@ def handle_mongo(args: argparse.Namespace) -> None:
     elif args.action == "clear":
         mgr.clear(args.name)
     elif args.action == "restore":
-        mgr.restore(args.name, args.backup_dir, legacy=args.legacy)
+        mgr.restore(args.name, args.backup_dir, legacy=args.legacy, target_db=args.target_db)
     else:
         raise ValueError(f"Unknown mongo action: {args.action}")
 
@@ -154,6 +170,14 @@ def main() -> None:
             handle_redis(args)
         elif args.service == "mongo":
             handle_mongo(args)
+        elif args.service == "archive":
+            from backup_tool.archive_crypto import generate_key, encrypt_file, decrypt_file
+            if args.action == "keygen":
+                generate_key(args.key_file)
+            elif args.action == "encrypt":
+                encrypt_file(args.input, args.output, args.key_file)
+            else:
+                decrypt_file(args.input, args.output, args.key_file)
         else:
             parser.error("Unknown service")
     except Exception as exc:
