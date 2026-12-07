@@ -1,5 +1,8 @@
 # Redis & Mongo Backup Tool
 
+Stream binary-safe Redis snapshots and staged MongoDB archives. Verify the backup before restoring, and use a disposable destination first: restore is destructive and not transactional.
+
+
 A small, modular CLI to back up, restore, and clear Redis keyspaces (by pattern) and MongoDB databases. It wraps Redis operations in Python and shells out to MongoDB Database Tools (`mongodump`/`mongorestore`).
 
 [![CI](https://github.com/dibbed/redis-mongo-backup-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/dibbed/redis-mongo-backup-tool/actions/workflows/ci.yml)
@@ -111,3 +114,5 @@ MongoDB uses a staged archive file, preserving the previous archive if mongodump
 Old Redis JSON and MongoDB directory backups remain readable via the explicit `--legacy` flag on restore. Old Redis backups cannot reconstruct absolute expiry or binary keys lost by the earlier format. New writes do not overwrite old-format backups.
 
 Both clear and restore are destructive operations. Protect backups from untrusted modification and keep an independent backup. Run `python -m pip install pytest` and `python -m pytest -q`; the CI Redis service tests use disposable keys, and Mongo command tests use mocks.
+
+[Start here: use cases, examples and limitations](docs/START_HERE.md)
